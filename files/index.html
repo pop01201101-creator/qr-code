@@ -1,0 +1,761 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>QR Attendance System</title>
+<script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script src="https://unpkg.com/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<script src="https://unpkg.com/jszip@3.10.1/dist/jszip.min.js"></script>
+<script src="https://unpkg.com/qrcode@1.5.3/build/qrcode.min.js"></script>
+<style>
+  *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+  :root{
+    --c-bg:#0f1117;--c-surface:#1a1d27;--c-surface2:#22263a;
+    --c-border:#2d3150;--c-border2:#3d4470;
+    --c-accent:#6c63ff;--c-accent2:#4ecdc4;
+    --c-text:#eef0ff;--c-text2:#8b90b8;--c-text3:#5a5f82;
+    --c-green:#22c55e;--c-red:#ef4444;--c-yellow:#f59e0b;
+    --c-success-bg:#052e16;--c-error-bg:#2d0a0a;--c-warn-bg:#1c1202;
+  }
+  body{background:var(--c-bg);color:var(--c-text);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:15px;line-height:1.5;min-height:100vh;overflow-x:hidden}
+  #root{display:flex;flex-direction:column;min-height:100vh}
+  button{cursor:pointer;border:none;background:none;color:inherit;font:inherit}
+  input,select,textarea{font:inherit;color:inherit}
+  a{color:inherit;text-decoration:none}
+  ::-webkit-scrollbar{width:4px;height:4px}
+  ::-webkit-scrollbar-track{background:var(--c-surface)}
+  ::-webkit-scrollbar-thumb{background:var(--c-border2);border-radius:2px}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback, createContext, useContext } = React;
+
+/* ═══════════════════════════════════════════════
+   PERSISTENCE LAYER
+═══════════════════════════════════════════════ */
+const Store = {
+  getEvents() { try { return JSON.parse(localStorage.getItem('qra_events') || '[]'); } catch { return []; } },
+  saveEvent(name) {
+    const events = this.getEvents();
+    if (!events.includes(name)) { events.unshift(name); localStorage.setItem('qra_events', JSON.stringify(events)); }
+  },
+  deleteEvent(name) {
+    const events = this.getEvents().filter(e => e !== name);
+    localStorage.setItem('qra_events', JSON.stringify(events));
+    localStorage.removeItem(`qra_attendance_${name}`);
+    localStorage.removeItem(`qra_roster_${name}`);
+  },
+  getAttendance(event) { try { return JSON.parse(localStorage.getItem(`qra_attendance_${event}`) || '[]'); } catch { return []; } },
+  addAttendance(event, record) {
+    const list = this.getAttendance(event);
+    list.unshift(record);
+    localStorage.setItem(`qra_attendance_${event}`, JSON.stringify(list));
+  },
+  clearAttendance(event) { localStorage.removeItem(`qra_attendance_${event}`); },
+  getRoster(event) { try { return JSON.parse(localStorage.getItem(`qra_roster_${event}`) || '[]'); } catch { return []; } },
+  saveRoster(event, roster) { localStorage.setItem(`qra_roster_${event}`, JSON.stringify(roster)); },
+};
+
+/* ═══════════════════════════════════════════════
+   OPTIONAL REST API HOOKS (set VITE_API_BASE_URL to enable)
+═══════════════════════════════════════════════
+const API_BASE = typeof import.meta !== 'undefined' ? import.meta.env?.VITE_API_BASE_URL : null;
+const api = {
+  async logAttendance(eventId, record) {
+    if (!API_BASE) return;
+    await fetch(`${API_BASE}/events/${encodeURIComponent(eventId)}/attendance`, {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(record)
+    });
+  },
+  async uploadRoster(eventId, roster) {
+    if (!API_BASE) return;
+    await fetch(`${API_BASE}/events/${encodeURIComponent(eventId)}/roster`, {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ roster })
+    });
+  },
+};
+═══════════════════════════════════════════════ */
+
+/* ═══════════════════════════════════════════════
+   CSV EXPORT
+═══════════════════════════════════════════════ */
+function exportCSV(rows, filename) {
+  if (!rows.length) return;
+  const headers = Object.keys(rows[0]);
+  const csv = [headers.join(','), ...rows.map(r => headers.map(h => `"${String(r[h] ?? '').replace(/"/g,'""')}"`).join(','))].join('\n');
+  const blob = new Blob([csv], { type: 'text/csv' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.download = filename; a.click();
+  URL.revokeObjectURL(url);
+}
+
+/* ═══════════════════════════════════════════════
+   TOAST SYSTEM
+═══════════════════════════════════════════════ */
+const ToastCtx = createContext(null);
+function ToastProvider({ children }) {
+  const [toasts, setToasts] = useState([]);
+  const push = useCallback((msg, type = 'success') => {
+    const id = Date.now() + Math.random();
+    setToasts(t => [...t, { id, msg, type }]);
+    setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 3500);
+  }, []);
+  return (
+    <ToastCtx.Provider value={push}>
+      {children}
+      <div style={{position:'fixed',bottom:'90px',left:'50%',transform:'translateX(-50%)',zIndex:999,display:'flex',flexDirection:'column',gap:'8px',alignItems:'center',pointerEvents:'none',width:'calc(100% - 32px)',maxWidth:'480px'}}>
+        {toasts.map(t => (
+          <div key={t.id} style={{
+            background: t.type==='success' ? '#052e16' : t.type==='error' ? '#2d0a0a' : '#1c1202',
+            border: `1px solid ${t.type==='success' ? '#16a34a' : t.type==='error' ? '#dc2626' : '#d97706'}`,
+            color: t.type==='success' ? '#4ade80' : t.type==='error' ? '#f87171' : '#fbbf24',
+            borderRadius:'12px',padding:'10px 16px',fontSize:'14px',fontWeight:'500',
+            display:'flex',alignItems:'center',gap:'8px',
+            animation:'slideUp .25s ease',pointerEvents:'auto',maxWidth:'100%',
+            boxShadow:'0 4px 20px rgba(0,0,0,.5)'
+          }}>
+            <span>{t.type==='success' ? '✓' : t.type==='error' ? '✕' : '!'}</span>
+            <span>{t.msg}</span>
+          </div>
+        ))}
+      </div>
+      <style>{`@keyframes slideUp{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}`}</style>
+    </ToastCtx.Provider>
+  );
+}
+const useToast = () => useContext(ToastCtx);
+
+/* ═══════════════════════════════════════════════
+   EVENT SELECTOR MODAL
+═══════════════════════════════════════════════ */
+function EventModal({ current, onSelect, onClose }) {
+  const [events, setEvents] = useState(Store.getEvents());
+  const [newName, setNewName] = useState('');
+  const toast = useToast();
+  const create = () => {
+    const n = newName.trim();
+    if (!n) return;
+    Store.saveEvent(n);
+    setEvents(Store.getEvents());
+    setNewName('');
+    onSelect(n);
+    toast(`Event "${n}" created`, 'success');
+  };
+  const remove = (e, ev) => {
+    e.stopPropagation();
+    if (!confirm(`Delete "${ev}" and all its data?`)) return;
+    Store.deleteEvent(ev);
+    setEvents(Store.getEvents());
+    if (current === ev) onSelect('');
+  };
+  return (
+    <div onClick={onClose} style={{position:'fixed',inset:0,background:'rgba(0,0,0,.7)',zIndex:500,display:'flex',alignItems:'flex-end',justifyContent:'center'}}>
+      <div onClick={e=>e.stopPropagation()} style={{background:'#1a1d27',borderRadius:'20px 20px 0 0',border:'1px solid #2d3150',width:'100%',maxWidth:'600px',padding:'24px',maxHeight:'80vh',overflowY:'auto'}}>
+        <div style={{width:'40px',height:'4px',background:'#2d3150',borderRadius:'2px',margin:'0 auto 20px'}}/>
+        <h2 style={{fontSize:'18px',fontWeight:'600',marginBottom:'20px',color:'#eef0ff'}}>Events</h2>
+        <div style={{display:'flex',gap:'8px',marginBottom:'20px'}}>
+          <input value={newName} onChange={e=>setNewName(e.target.value)} onKeyDown={e=>e.key==='Enter'&&create()} placeholder="New event name…"
+            style={{flex:1,background:'#22263a',border:'1px solid #2d3150',borderRadius:'10px',padding:'10px 14px',color:'#eef0ff',fontSize:'15px',outline:'none'}}/>
+          <button onClick={create} style={{background:'#6c63ff',color:'#fff',borderRadius:'10px',padding:'10px 20px',fontWeight:'600',fontSize:'14px'}}>Create</button>
+        </div>
+        {events.length === 0 && <p style={{color:'#5a5f82',textAlign:'center',padding:'24px 0'}}>No events yet. Create one above.</p>}
+        <div style={{display:'flex',flexDirection:'column',gap:'8px'}}>
+          {events.map(ev => (
+            <div key={ev} onClick={()=>{onSelect(ev);onClose();}} style={{
+              display:'flex',alignItems:'center',justifyContent:'space-between',
+              background: ev===current ? '#2a2560' : '#22263a',
+              border: `1px solid ${ev===current ? '#6c63ff' : '#2d3150'}`,
+              borderRadius:'12px',padding:'12px 16px',cursor:'pointer',
+              transition:'background .15s'
+            }}>
+              <div style={{display:'flex',alignItems:'center',gap:'12px'}}>
+                {ev===current && <span style={{width:'8px',height:'8px',borderRadius:'50%',background:'#6c63ff',flexShrink:0,boxShadow:'0 0 8px #6c63ff'}}/>}
+                <span style={{fontWeight:'500',color:'#eef0ff'}}>{ev}</span>
+              </div>
+              <button onClick={e=>remove(e,ev)} style={{color:'#5a5f82',padding:'4px 8px',borderRadius:'6px',fontSize:'13px',transition:'color .15s'}}
+                onMouseEnter={e=>e.target.style.color='#ef4444'} onMouseLeave={e=>e.target.style.color='#5a5f82'}>✕</button>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════════════
+   SCAN SCREEN
+═══════════════════════════════════════════════ */
+function ScanScreen({ event, onPickEvent }) {
+  const [scanning, setScanning] = useState(false);
+  const [manualId, setManualId] = useState('');
+  const [recentScans, setRecentScans] = useState([]);
+  const scannerRef = useRef(null);
+  const scannerInstanceRef = useRef(null);
+  const toast = useToast();
+
+  const logEntry = useCallback((id, source = 'scan') => {
+    if (!event) { toast('Select an event first', 'warning'); return false; }
+    const roster = Store.getRoster(event);
+    const existing = Store.getAttendance(event);
+    const dup = existing.find(r => r.id === id);
+    if (dup) {
+      toast(`Already checked in: ${id}`, 'warning');
+      return false;
+    }
+    const rosterMatch = roster.find(r => String(r.id) === String(id));
+    const name = rosterMatch ? (rosterMatch.name || rosterMatch.Name || rosterMatch.fullName || rosterMatch.full_name || id) : id;
+    const record = { id, name, timestamp: new Date().toISOString(), source };
+    Store.addAttendance(event, record);
+    setRecentScans(s => [record, ...s].slice(0, 5));
+    toast(`✓ Checked in: ${name}`, 'success');
+    return true;
+  }, [event, toast]);
+
+  const startScanner = useCallback(() => {
+    if (!event) { toast('Select an event first', 'warning'); return; }
+    setScanning(true);
+    requestAnimationFrame(() => {
+      const scanner = new Html5Qrcode('qr-reader');
+      scannerInstanceRef.current = scanner;
+      scanner.start(
+        { facingMode: 'environment' },
+        { fps: 10, qrbox: { width: 240, height: 240 } },
+        (decoded) => { logEntry(decoded.trim()); },
+        () => {}
+      ).catch(err => {
+        toast('Camera error: ' + (err.message || err), 'error');
+        setScanning(false);
+      });
+    });
+  }, [event, logEntry, toast]);
+
+  const stopScanner = useCallback(async () => {
+    if (scannerInstanceRef.current) {
+      try { await scannerInstanceRef.current.stop(); } catch {}
+      scannerInstanceRef.current = null;
+    }
+    setScanning(false);
+  }, []);
+
+  useEffect(() => () => { stopScanner(); }, []);
+
+  const handleManual = () => {
+    const id = manualId.trim();
+    if (!id) return;
+    if (logEntry(id, 'manual')) setManualId('');
+  };
+
+  const todayCount = Store.getAttendance(event).filter(r => {
+    const d = new Date(r.timestamp); const today = new Date();
+    return d.getFullYear()===today.getFullYear() && d.getMonth()===today.getMonth() && d.getDate()===today.getDate();
+  }).length;
+
+  return (
+    <div style={{padding:'16px',maxWidth:'600px',margin:'0 auto',paddingBottom:'90px'}}>
+      <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:'20px'}}>
+        <div>
+          <div style={{fontSize:'12px',color:'#5a5f82',textTransform:'uppercase',letterSpacing:'.08em',marginBottom:'4px'}}>Current Event</div>
+          <button onClick={onPickEvent} style={{display:'flex',alignItems:'center',gap:'8px',background:'#22263a',border:'1px solid #2d3150',borderRadius:'10px',padding:'8px 14px',color:'#eef0ff',fontWeight:'600',fontSize:'15px'}}>
+            {event || <span style={{color:'#5a5f82'}}>Select event…</span>}
+            <span style={{color:'#5a5f82',fontSize:'12px'}}>▾</span>
+          </button>
+        </div>
+        {event && (
+          <div style={{textAlign:'right'}}>
+            <div style={{fontSize:'28px',fontWeight:'700',color:'#6c63ff',lineHeight:1}}>{todayCount}</div>
+            <div style={{fontSize:'11px',color:'#5a5f82'}}>today</div>
+          </div>
+        )}
+      </div>
+
+      <div style={{position:'relative',background:'#22263a',borderRadius:'20px',border:'1px solid #2d3150',overflow:'hidden',marginBottom:'16px',minHeight:'300px',display:'flex',alignItems:'center',justifyContent:'center'}}>
+        <div id="qr-reader" ref={scannerRef} style={{width:'100%',display: scanning ? 'block' : 'none'}}/>
+        {!scanning && (
+          <div style={{textAlign:'center',padding:'40px 20px'}}>
+            <div style={{fontSize:'64px',marginBottom:'16px',lineHeight:1}}>📷</div>
+            <p style={{color:'#8b90b8',fontSize:'15px',marginBottom:'8px'}}>Point camera at a QR code</p>
+            <p style={{color:'#5a5f82',fontSize:'13px'}}>Works with any QR code containing an attendee ID</p>
+          </div>
+        )}
+      </div>
+
+      <button onClick={scanning ? stopScanner : startScanner} style={{
+        width:'100%',padding:'16px',borderRadius:'14px',fontWeight:'700',fontSize:'16px',marginBottom:'16px',
+        background: scanning ? 'transparent' : 'linear-gradient(135deg,#6c63ff,#4ecdc4)',
+        border: scanning ? '2px solid #ef4444' : 'none',
+        color: scanning ? '#ef4444' : '#fff',
+        transition:'all .2s',letterSpacing:'.02em'
+      }}>
+        {scanning ? '⏹  Stop Camera' : '▶  Start Camera Scan'}
+      </button>
+
+      <div style={{background:'#22263a',borderRadius:'14px',border:'1px solid #2d3150',padding:'16px',marginBottom:'16px'}}>
+        <div style={{fontSize:'12px',color:'#5a5f82',marginBottom:'10px',textTransform:'uppercase',letterSpacing:'.08em'}}>Manual Entry</div>
+        <div style={{display:'flex',gap:'8px'}}>
+          <input value={manualId} onChange={e=>setManualId(e.target.value)} onKeyDown={e=>e.key==='Enter'&&handleManual()} placeholder="Enter attendee ID…"
+            style={{flex:1,background:'#0f1117',border:'1px solid #2d3150',borderRadius:'10px',padding:'10px 14px',color:'#eef0ff',fontSize:'15px',outline:'none'}}/>
+          <button onClick={handleManual} style={{background:'#6c63ff',color:'#fff',borderRadius:'10px',padding:'10px 20px',fontWeight:'600',fontSize:'14px',whiteSpace:'nowrap'}}>Check In</button>
+        </div>
+      </div>
+
+      {recentScans.length > 0 && (
+        <div style={{background:'#22263a',borderRadius:'14px',border:'1px solid #2d3150',padding:'16px'}}>
+          <div style={{fontSize:'12px',color:'#5a5f82',marginBottom:'12px',textTransform:'uppercase',letterSpacing:'.08em'}}>Recent Scans</div>
+          {recentScans.map((r,i) => (
+            <div key={i} style={{display:'flex',alignItems:'center',gap:'12px',padding:'8px 0',borderBottom: i<recentScans.length-1 ? '1px solid #1a1d27' : 'none'}}>
+              <div style={{width:'8px',height:'8px',borderRadius:'50%',background:'#22c55e',flexShrink:0}}/>
+              <div style={{flex:1}}>
+                <div style={{fontWeight:'500',fontSize:'14px'}}>{r.name}</div>
+                <div style={{fontSize:'12px',color:'#5a5f82'}}>{r.id !== r.name ? r.id + ' · ' : ''}{r.source === 'manual' ? 'manual' : 'scanned'}</div>
+              </div>
+              <div style={{fontSize:'12px',color:'#5a5f82'}}>{new Date(r.timestamp).toLocaleTimeString()}</div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════════════
+   ATTENDANCE LIST SCREEN
+═══════════════════════════════════════════════ */
+function AttendanceScreen({ event, onPickEvent }) {
+  const [attendance, setAttendance] = useState([]);
+  const [search, setSearch] = useState('');
+  const [sortKey, setSortKey] = useState('timestamp');
+  const [sortDir, setSortDir] = useState('desc');
+  const toast = useToast();
+
+  const reload = useCallback(() => setAttendance(Store.getAttendance(event || '')), [event]);
+  useEffect(() => { reload(); const iv = setInterval(reload, 3000); return () => clearInterval(iv); }, [reload]);
+
+  const sorted = [...attendance]
+    .filter(r => !search || [r.name,r.id].some(v => v?.toLowerCase().includes(search.toLowerCase())))
+    .sort((a,b) => {
+      let va = a[sortKey] ?? '', vb = b[sortKey] ?? '';
+      if (sortDir === 'desc') [va,vb] = [vb,va];
+      return String(va).localeCompare(String(vb));
+    });
+
+  const toggleSort = (key) => {
+    if (sortKey === key) setSortDir(d => d === 'asc' ? 'desc' : 'asc');
+    else { setSortKey(key); setSortDir('asc'); }
+  };
+
+  const SortIcon = ({ k }) => sortKey !== k ? <span style={{color:'#3d4470'}}>⇅</span>
+    : sortDir === 'asc' ? <span style={{color:'#6c63ff'}}>↑</span> : <span style={{color:'#6c63ff'}}>↓</span>;
+
+  const handleClear = () => {
+    if (!confirm(`Clear all attendance for "${event}"?`)) return;
+    Store.clearAttendance(event);
+    setAttendance([]);
+    toast('Attendance cleared', 'success');
+  };
+
+  if (!event) return (
+    <div style={{display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',height:'60vh',gap:'16px',padding:'20px'}}>
+      <div style={{fontSize:'56px'}}>📋</div>
+      <p style={{color:'#8b90b8',textAlign:'center'}}>No event selected</p>
+      <button onClick={onPickEvent} style={{background:'#6c63ff',color:'#fff',borderRadius:'12px',padding:'12px 28px',fontWeight:'600',fontSize:'15px'}}>Select Event</button>
+    </div>
+  );
+
+  return (
+    <div style={{padding:'16px',maxWidth:'700px',margin:'0 auto',paddingBottom:'90px'}}>
+      <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:'16px',flexWrap:'wrap',gap:'10px'}}>
+        <div>
+          <button onClick={onPickEvent} style={{display:'flex',alignItems:'center',gap:'6px',background:'none',padding:0,color:'#6c63ff',fontWeight:'600',fontSize:'15px'}}>
+            {event} <span style={{color:'#5a5f82',fontSize:'12px'}}>▾</span>
+          </button>
+          <div style={{fontSize:'13px',color:'#5a5f82',marginTop:'2px'}}>{attendance.length} checked in</div>
+        </div>
+        <div style={{display:'flex',gap:'8px'}}>
+          <button onClick={()=>exportCSV(sorted, `attendance-${event}.csv`)} style={{background:'#22263a',border:'1px solid #2d3150',borderRadius:'10px',padding:'8px 14px',color:'#eef0ff',fontSize:'13px',fontWeight:'500'}}>
+            ↓ CSV
+          </button>
+          <button onClick={handleClear} style={{background:'#2d0a0a',border:'1px solid #7f1d1d',borderRadius:'10px',padding:'8px 14px',color:'#f87171',fontSize:'13px',fontWeight:'500'}}>
+            Clear
+          </button>
+        </div>
+      </div>
+
+      <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search by name or ID…"
+        style={{width:'100%',background:'#22263a',border:'1px solid #2d3150',borderRadius:'12px',padding:'11px 16px',color:'#eef0ff',fontSize:'15px',outline:'none',marginBottom:'12px'}}/>
+
+      {sorted.length === 0 ? (
+        <div style={{textAlign:'center',padding:'60px 20px'}}>
+          <div style={{fontSize:'40px',marginBottom:'12px'}}>🔍</div>
+          <p style={{color:'#5a5f82'}}>{search ? 'No results found' : 'No attendance records yet'}</p>
+        </div>
+      ) : (
+        <div style={{background:'#22263a',borderRadius:'14px',border:'1px solid #2d3150',overflow:'hidden'}}>
+          <div style={{display:'grid',gridTemplateColumns:'1fr 1.2fr 1fr auto',padding:'10px 16px',borderBottom:'1px solid #2d3150',fontSize:'12px',color:'#5a5f82',textTransform:'uppercase',letterSpacing:'.06em'}}>
+            {['name','id','timestamp'].map(k => (
+              <button key={k} onClick={()=>toggleSort(k)} style={{textAlign:'left',display:'flex',alignItems:'center',gap:'4px',color:'#5a5f82',fontSize:'12px',textTransform:'uppercase',letterSpacing:'.06em',fontFamily:'inherit'}}>
+                {k === 'timestamp' ? 'Time' : k} <SortIcon k={k}/>
+              </button>
+            ))}
+            <span>Via</span>
+          </div>
+          {sorted.map((r, i) => (
+            <div key={r.id+r.timestamp} style={{display:'grid',gridTemplateColumns:'1fr 1.2fr 1fr auto',padding:'12px 16px',borderBottom: i<sorted.length-1 ? '1px solid #1a1d27' : 'none',alignItems:'center',gap:'8px'}}>
+              <span style={{fontWeight:'500',fontSize:'14px',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{r.name}</span>
+              <span style={{color:'#8b90b8',fontSize:'13px',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{r.id}</span>
+              <span style={{color:'#5a5f82',fontSize:'13px'}}>{new Date(r.timestamp).toLocaleString('en-US',{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})}</span>
+              <span style={{
+                fontSize:'11px',padding:'2px 8px',borderRadius:'6px',fontWeight:'600',textTransform:'uppercase',letterSpacing:'.05em',whiteSpace:'nowrap',
+                background: r.source==='manual' ? '#1c1202' : '#052e16',
+                color: r.source==='manual' ? '#fbbf24' : '#4ade80',
+                border: `1px solid ${r.source==='manual' ? '#d97706' : '#16a34a'}`
+              }}>{r.source==='manual' ? 'manual' : 'scan'}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════════════
+   ROSTER / QR GENERATOR SCREEN
+═══════════════════════════════════════════════ */
+function RosterScreen({ event, onPickEvent }) {
+  const [roster, setRoster] = useState([]);
+  const [columns, setColumns] = useState([]);
+  const [mapping, setMapping] = useState({ id: '', name: '' });
+  const [step, setStep] = useState('upload'); // upload | map | preview | ready
+  const [rawData, setRawData] = useState(null);
+  const [generating, setGenerating] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState('all'); // all | present | absent
+  const fileRef = useRef();
+  const toast = useToast();
+
+  useEffect(() => {
+    if (!event) return;
+    const saved = Store.getRoster(event);
+    if (saved.length) { setRoster(saved); setStep('ready'); }
+    else setStep('upload');
+  }, [event]);
+
+  const handleFile = (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    const reader = new FileReader();
+    reader.onload = ev => {
+      try {
+        const wb = XLSX.read(ev.target.result, { type: 'binary' });
+        const ws = wb.Sheets[wb.SheetNames[0]];
+        const data = XLSX.utils.sheet_to_json(ws, { defval: '' });
+        if (!data.length) { toast('File is empty', 'error'); return; }
+        setRawData(data);
+        const cols = Object.keys(data[0]);
+        setColumns(cols);
+        // Auto-detect common column names
+        const idGuess = cols.find(c => /^(id|student_?id|emp(loyee)?_?id|code|number)$/i.test(c)) || cols[0];
+        const nameGuess = cols.find(c => /^(name|full_?name|student_?name|employee_?name)$/i.test(c)) || cols[1] || cols[0];
+        setMapping({ id: idGuess, name: nameGuess });
+        setStep('map');
+      } catch(err) { toast('Failed to parse file: ' + err.message, 'error'); }
+    };
+    reader.readAsBinaryString(file);
+  };
+
+  const applyMapping = () => {
+    if (!mapping.id) { toast('Select an ID column', 'error'); return; }
+    const mapped = rawData.map(row => ({ id: String(row[mapping.id] ?? '').trim(), name: String(row[mapping.name] ?? row[mapping.id] ?? '').trim(), ...row }));
+    const deduped = [];
+    const seen = new Set();
+    mapped.forEach(r => { if (!seen.has(r.id)) { seen.add(r.id); deduped.push(r); } });
+    if (deduped.length < mapped.length) toast(`${mapped.length - deduped.length} duplicate IDs removed`, 'warning');
+    setRoster(deduped);
+    Store.saveRoster(event, deduped);
+    setStep('ready');
+    toast(`Roster saved: ${deduped.length} entries`, 'success');
+  };
+
+  const resetRoster = () => {
+    if (!confirm('Clear this roster?')) return;
+    Store.saveRoster(event, []);
+    setRoster([]); setRawData(null); setColumns([]); setStep('upload');
+    if (fileRef.current) fileRef.current.value = '';
+  };
+
+  const generateQRForEntry = async (entry) => {
+    return new Promise((resolve, reject) => {
+      QRCode.toDataURL(String(entry.id), { width: 300, margin: 2, color: { dark: '#000', light: '#fff' } }, (err, url) => {
+        if (err) reject(err); else resolve(url);
+      });
+    });
+  };
+
+  const downloadAll = async () => {
+    if (!roster.length) return;
+    setGenerating(true); setProgress(0);
+    try {
+      const zip = new JSZip();
+      const folder = zip.folder('qr-codes');
+      for (let i = 0; i < roster.length; i++) {
+        const entry = roster[i];
+        const dataUrl = await generateQRForEntry(entry);
+        const base64 = dataUrl.split(',')[1];
+        const filename = `${entry.id}_${entry.name.replace(/[^a-z0-9]/gi,'_')}.png`;
+        folder.file(filename, base64, { base64: true });
+        setProgress(Math.round((i+1)/roster.length*100));
+      }
+      const blob = await zip.generateAsync({ type: 'blob' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = url; a.download = `qr-codes-${event}.zip`; a.click();
+      URL.revokeObjectURL(url);
+      toast(`Downloaded ${roster.length} QR codes`, 'success');
+    } catch(err) { toast('ZIP error: ' + err.message, 'error'); }
+    setGenerating(false); setProgress(0);
+  };
+
+  const downloadSingle = async (entry) => {
+    try {
+      const url = await generateQRForEntry(entry);
+      const a = document.createElement('a'); a.href = url; a.download = `${entry.id}.png`; a.click();
+    } catch(err) { toast('Error: ' + err.message, 'error'); }
+  };
+
+  const attendance = Store.getAttendance(event || '');
+  const checkedIds = new Set(attendance.map(r => r.id));
+
+  const filtered = roster.filter(r => {
+    const matchSearch = !search || [r.id,r.name].some(v => v?.toLowerCase().includes(search.toLowerCase()));
+    const matchFilter = filter === 'all' || (filter === 'present' && checkedIds.has(r.id)) || (filter === 'absent' && !checkedIds.has(r.id));
+    return matchSearch && matchFilter;
+  });
+
+  if (!event) return (
+    <div style={{display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',height:'60vh',gap:'16px',padding:'20px'}}>
+      <div style={{fontSize:'56px'}}>🗂</div>
+      <p style={{color:'#8b90b8',textAlign:'center'}}>No event selected</p>
+      <button onClick={onPickEvent} style={{background:'#6c63ff',color:'#fff',borderRadius:'12px',padding:'12px 28px',fontWeight:'600',fontSize:'15px'}}>Select Event</button>
+    </div>
+  );
+
+  return (
+    <div style={{padding:'16px',maxWidth:'700px',margin:'0 auto',paddingBottom:'90px'}}>
+      <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:'20px',flexWrap:'wrap',gap:'10px'}}>
+        <button onClick={onPickEvent} style={{display:'flex',alignItems:'center',gap:'6px',background:'none',padding:0,color:'#6c63ff',fontWeight:'600',fontSize:'15px'}}>
+          {event} <span style={{color:'#5a5f82',fontSize:'12px'}}>▾</span>
+        </button>
+        {step === 'ready' && (
+          <div style={{display:'flex',gap:'8px'}}>
+            <button onClick={resetRoster} style={{background:'#2d0a0a',border:'1px solid #7f1d1d',borderRadius:'10px',padding:'8px 14px',color:'#f87171',fontSize:'13px'}}>Replace Roster</button>
+            <button onClick={downloadAll} disabled={generating} style={{
+              background: generating ? '#22263a' : 'linear-gradient(135deg,#6c63ff,#4ecdc4)',
+              color:'#fff',borderRadius:'10px',padding:'8px 16px',fontWeight:'600',fontSize:'13px',
+              display:'flex',alignItems:'center',gap:'6px',opacity:generating?0.7:1
+            }}>
+              {generating ? `${progress}%` : `↓ ZIP All (${roster.length})`}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* STEP: UPLOAD */}
+      {step === 'upload' && (
+        <div style={{textAlign:'center'}}>
+          <div style={{background:'#22263a',border:'2px dashed #2d3150',borderRadius:'20px',padding:'60px 24px',cursor:'pointer',transition:'border-color .2s'}}
+            onClick={()=>fileRef.current?.click()}
+            onDragOver={e=>{e.preventDefault();e.currentTarget.style.borderColor='#6c63ff'}}
+            onDragLeave={e=>e.currentTarget.style.borderColor='#2d3150'}
+            onDrop={e=>{e.preventDefault();e.currentTarget.style.borderColor='#2d3150';handleFile({target:{files:e.dataTransfer.files}})}}>
+            <div style={{fontSize:'56px',marginBottom:'16px'}}>📂</div>
+            <h3 style={{fontSize:'18px',fontWeight:'600',marginBottom:'8px'}}>Upload Roster</h3>
+            <p style={{color:'#8b90b8',marginBottom:'16px',fontSize:'14px'}}>Drag & drop or click to browse</p>
+            <div style={{display:'flex',gap:'8px',justifyContent:'center',flexWrap:'wrap'}}>
+              {['Excel (.xlsx)','CSV (.csv)'].map(t=>(
+                <span key={t} style={{background:'#1a1d27',border:'1px solid #2d3150',borderRadius:'8px',padding:'4px 12px',fontSize:'12px',color:'#8b90b8'}}>{t}</span>
+              ))}
+            </div>
+            <input ref={fileRef} type="file" accept=".xlsx,.xls,.csv" onChange={handleFile} style={{display:'none'}}/>
+          </div>
+          <p style={{color:'#5a5f82',fontSize:'13px',marginTop:'16px'}}>Your file should have columns for attendee ID and name</p>
+        </div>
+      )}
+
+      {/* STEP: MAP COLUMNS */}
+      {step === 'map' && rawData && (
+        <div>
+          <div style={{background:'#22263a',borderRadius:'14px',border:'1px solid #2d3150',padding:'20px',marginBottom:'16px'}}>
+            <h3 style={{fontSize:'16px',fontWeight:'600',marginBottom:'4px'}}>Map Columns</h3>
+            <p style={{color:'#8b90b8',fontSize:'13px',marginBottom:'20px'}}>Match your spreadsheet columns to the required fields</p>
+            <div style={{display:'grid',gap:'14px'}}>
+              {[['id','ID / Badge Number *','Required — used for QR code and check-in'],['name','Display Name','Shown in attendance list']].map(([field,label,desc])=>(
+                <div key={field}>
+                  <label style={{display:'block',fontSize:'13px',fontWeight:'500',color:'#eef0ff',marginBottom:'6px'}}>{label}</label>
+                  <select value={mapping[field]} onChange={e=>setMapping(m=>({...m,[field]:e.target.value}))}
+                    style={{width:'100%',background:'#0f1117',border:'1px solid #2d3150',borderRadius:'10px',padding:'10px 14px',color:'#eef0ff',fontSize:'14px',outline:'none'}}>
+                    <option value="">— Select column —</option>
+                    {columns.map(c=><option key={c} value={c}>{c}</option>)}
+                  </select>
+                  <p style={{fontSize:'12px',color:'#5a5f82',marginTop:'4px'}}>{desc}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+          <div style={{background:'#1a1d27',borderRadius:'12px',border:'1px solid #2d3150',padding:'16px',marginBottom:'16px',overflowX:'auto'}}>
+            <div style={{fontSize:'12px',color:'#5a5f82',marginBottom:'10px',textTransform:'uppercase',letterSpacing:'.08em'}}>Preview (first 3 rows)</div>
+            <table style={{width:'100%',borderCollapse:'collapse',fontSize:'13px'}}>
+              <thead><tr>{columns.slice(0,6).map(c=><th key={c} style={{textAlign:'left',padding:'6px 10px',color:'#5a5f82',borderBottom:'1px solid #2d3150',whiteSpace:'nowrap'}}>{c}</th>)}</tr></thead>
+              <tbody>{rawData.slice(0,3).map((row,i)=><tr key={i}>{columns.slice(0,6).map(c=><td key={c} style={{padding:'6px 10px',borderBottom:'1px solid #1a1d27',color:'#8b90b8',whiteSpace:'nowrap',overflow:'hidden',maxWidth:'120px',textOverflow:'ellipsis'}}>{String(row[c]??'')}</td>)}</tr>)}</tbody>
+            </table>
+          </div>
+          <div style={{display:'flex',gap:'10px'}}>
+            <button onClick={()=>setStep('upload')} style={{flex:1,padding:'12px',borderRadius:'12px',background:'#22263a',border:'1px solid #2d3150',color:'#8b90b8',fontWeight:'500'}}>← Back</button>
+            <button onClick={applyMapping} style={{flex:2,padding:'12px',borderRadius:'12px',background:'linear-gradient(135deg,#6c63ff,#4ecdc4)',color:'#fff',fontWeight:'700',fontSize:'15px'}}>
+              Import {rawData.length} Records →
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* STEP: READY */}
+      {step === 'ready' && (
+        <div>
+          {generating && (
+            <div style={{background:'#22263a',borderRadius:'12px',border:'1px solid #2d3150',padding:'16px',marginBottom:'16px'}}>
+              <div style={{display:'flex',justifyContent:'space-between',fontSize:'13px',color:'#8b90b8',marginBottom:'8px'}}>
+                <span>Generating QR codes…</span><span>{progress}%</span>
+              </div>
+              <div style={{height:'6px',background:'#0f1117',borderRadius:'3px',overflow:'hidden'}}>
+                <div style={{height:'100%',width:`${progress}%`,background:'linear-gradient(90deg,#6c63ff,#4ecdc4)',transition:'width .1s',borderRadius:'3px'}}/>
+              </div>
+            </div>
+          )}
+
+          <div style={{display:'grid',gridTemplateColumns:'repeat(3,1fr)',gap:'10px',marginBottom:'16px'}}>
+            {[['Total',roster.length,'#6c63ff'],['Present',checkedIds.size,'#22c55e'],['Absent',roster.length-checkedIds.size,'#ef4444']].map(([label,val,color])=>(
+              <div key={label} style={{background:'#22263a',borderRadius:'12px',border:'1px solid #2d3150',padding:'14px',textAlign:'center'}}>
+                <div style={{fontSize:'28px',fontWeight:'700',color,lineHeight:1}}>{val}</div>
+                <div style={{fontSize:'12px',color:'#5a5f82',marginTop:'4px'}}>{label}</div>
+              </div>
+            ))}
+          </div>
+
+          <div style={{display:'flex',gap:'8px',marginBottom:'12px'}}>
+            <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search roster…"
+              style={{flex:1,background:'#22263a',border:'1px solid #2d3150',borderRadius:'10px',padding:'10px 14px',color:'#eef0ff',fontSize:'14px',outline:'none'}}/>
+            <select value={filter} onChange={e=>setFilter(e.target.value)}
+              style={{background:'#22263a',border:'1px solid #2d3150',borderRadius:'10px',padding:'10px 12px',color:'#eef0ff',fontSize:'14px',outline:'none'}}>
+              <option value="all">All</option>
+              <option value="present">Present</option>
+              <option value="absent">Absent</option>
+            </select>
+          </div>
+
+          <div style={{background:'#22263a',borderRadius:'14px',border:'1px solid #2d3150',overflow:'hidden'}}>
+            {filtered.slice(0,100).map((entry, i) => {
+              const present = checkedIds.has(entry.id);
+              return (
+                <div key={entry.id} style={{display:'flex',alignItems:'center',gap:'12px',padding:'12px 16px',borderBottom:i<filtered.length-1?'1px solid #1a1d27':'none'}}>
+                  <div style={{width:'8px',height:'8px',borderRadius:'50%',flexShrink:0,background:present?'#22c55e':'#3d4470'}}/>
+                  <div style={{flex:1,minWidth:0}}>
+                    <div style={{fontWeight:'500',fontSize:'14px',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{entry.name}</div>
+                    <div style={{fontSize:'12px',color:'#5a5f82'}}>{entry.id}</div>
+                  </div>
+                  <button onClick={()=>downloadSingle(entry)} title="Download QR"
+                    style={{background:'#1a1d27',border:'1px solid #2d3150',borderRadius:'8px',padding:'6px 10px',color:'#8b90b8',fontSize:'13px',flexShrink:0}}>
+                    QR ↓
+                  </button>
+                </div>
+              );
+            })}
+            {filtered.length > 100 && (
+              <div style={{padding:'12px',textAlign:'center',color:'#5a5f82',fontSize:'13px'}}>
+                Showing 100 of {filtered.length} — use search to narrow results
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════════════
+   NAV BAR
+═══════════════════════════════════════════════ */
+function NavBar({ active, onChange }) {
+  const tabs = [
+    { id: 'scan', label: 'Scan', icon: '⬛' },
+    { id: 'attendance', label: 'Attendance', icon: '📋' },
+    { id: 'roster', label: 'Roster', icon: '🗂' },
+  ];
+  return (
+    <nav style={{position:'fixed',bottom:0,left:0,right:0,background:'#1a1d27',borderTop:'1px solid #2d3150',display:'flex',zIndex:100,backdropFilter:'blur(10px)'}}>
+      {tabs.map(t => (
+        <button key={t.id} onClick={()=>onChange(t.id)} style={{
+          flex:1,padding:'12px 8px 16px',display:'flex',flexDirection:'column',alignItems:'center',gap:'4px',
+          borderTop: active===t.id ? '2px solid #6c63ff' : '2px solid transparent',
+          color: active===t.id ? '#6c63ff' : '#5a5f82',
+          transition:'color .15s',background:'none',fontFamily:'inherit'
+        }}>
+          <span style={{fontSize:'20px',lineHeight:1}}>{t.icon}</span>
+          <span style={{fontSize:'11px',fontWeight:'600',letterSpacing:'.04em',textTransform:'uppercase'}}>{t.label}</span>
+        </button>
+      ))}
+    </nav>
+  );
+}
+
+/* ═══════════════════════════════════════════════
+   ROOT APP
+═══════════════════════════════════════════════ */
+function App() {
+  const [screen, setScreen] = useState('scan');
+  const [event, setEvent] = useState(() => {
+    const events = Store.getEvents();
+    return events[0] || '';
+  });
+  const [showEventModal, setShowEventModal] = useState(false);
+
+  return (
+    <ToastProvider>
+      <div style={{display:'flex',flexDirection:'column',minHeight:'100vh'}}>
+        <header style={{background:'#1a1d27',borderBottom:'1px solid #2d3150',padding:'12px 20px',display:'flex',alignItems:'center',justifyContent:'space-between',position:'sticky',top:0,zIndex:50}}>
+          <div style={{display:'flex',alignItems:'center',gap:'10px'}}>
+            <div style={{width:'28px',height:'28px',background:'linear-gradient(135deg,#6c63ff,#4ecdc4)',borderRadius:'8px',display:'flex',alignItems:'center',justifyContent:'center',fontSize:'14px'}}>📸</div>
+            <span style={{fontWeight:'700',fontSize:'16px',letterSpacing:'-.01em'}}>QR Attendance</span>
+          </div>
+          <button onClick={()=>setShowEventModal(true)} style={{
+            background:'#22263a',border:'1px solid #2d3150',borderRadius:'10px',padding:'6px 14px',
+            fontSize:'13px',fontWeight:'500',color: event ? '#eef0ff' : '#6c63ff',
+            display:'flex',alignItems:'center',gap:'6px',maxWidth:'180px',overflow:'hidden'
+          }}>
+            <span style={{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{event || 'No event'}</span>
+            <span style={{flexShrink:0,color:'#5a5f82'}}>▾</span>
+          </button>
+        </header>
+
+        <main style={{flex:1}}>
+          {screen === 'scan' && <ScanScreen event={event} onPickEvent={()=>setShowEventModal(true)}/>}
+          {screen === 'attendance' && <AttendanceScreen event={event} onPickEvent={()=>setShowEventModal(true)}/>}
+          {screen === 'roster' && <RosterScreen event={event} onPickEvent={()=>setShowEventModal(true)}/>}
+        </main>
+
+        <NavBar active={screen} onChange={setScreen}/>
+
+        {showEventModal && (
+          <EventModal current={event} onSelect={setEvent} onClose={()=>setShowEventModal(false)}/>
+        )}
+      </div>
+    </ToastProvider>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>
